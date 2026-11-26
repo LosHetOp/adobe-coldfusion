@@ -18,6 +18,10 @@ sudo bash setup.sh [options]
   --install-type TYPE         developer (default) or trial
   --no-lockdown               Updates still mandatory
   --update-only               Explicit update of existing installation; no credentials changed
+  --allow-unsupported-os      Run on a non-24.04 Ubuntu release (untested, outside Adobe support)
+  --reset                     Stop and fully remove a previous install/work dir, Apache
+                               connector config, and runtime user, then exit. Use after a
+                               failed attempt instead of ad hoc manual cleanup.
   --help
 USAGE
 }
@@ -120,6 +124,78 @@ for proc in pathlib.Path('/proc').iterdir():
     except (OSError, PermissionError):
         pass
 PY
+}
+apache_ctl() {
+  # Drive Apache the same way regardless of whether systemd is PID 1. Some
+  # hosts (containers without an init system) have systemctl installed but
+  # not running, which fails every call with "System has not been booted
+  # with systemd..."; detect the live socket, not just the binary. On the
+  # non-systemd path, apachectl needs its lock directory, which never gets
+  # created by tmpfiles.d without systemd, so provision it on every call;
+  # it is a no-op once it exists.
+  local action=$1
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    case "$action" in
+      enable) systemctl enable --now "${APACHE_SERVICE}" ;;
+      *) systemctl "$action" "${APACHE_SERVICE}" ;;
+    esac
+    return
+  fi
+  install -d -m 0755 -o root -g root /run/lock /run/lock/apache2
+  case "$action" in
+    enable|start) "${APACHE_CTL_PATH}" start ;;
+    restart) "${APACHE_CTL_PATH}" restart ;;
+    stop) "${APACHE_CTL_PATH}" stop ;;
+    *) die "apache_ctl: unknown action $action" ;;
+  esac
+}
+reset_lab() {
+  log 'Resetting local ColdFusion 2025 lab state (stop runtime, remove connector config, remove install, remove runtime user)...'
+  if [[ -x "$CF_INSTALL_DIR/cfusion/bin/coldfusion" ]]; then
+    timeout -k 10 120 "$CF_INSTALL_DIR/cfusion/bin/coldfusion" stop 9>&- 3>&- 4>&- 2>/dev/null || true
+  fi
+  pkill -f '/[c]fusion/(runtime|bin)' 2>/dev/null || true
+  local waited=0
+  while [[ -n $(runtime_pids) ]]; do
+    (( waited < 120 )) || die 'ColdFusion runtime is still active after 120s; refusing to continue the reset. Stop it manually, then retry --reset.'
+    sleep 5; waited=$((waited + 5))
+  done
+
+  if [[ -x "$CF_INSTALL_DIR/jre/bin/java" && -f "$CF_INSTALL_DIR/cfusion/runtime/lib/wsconfig.jar" ]]; then
+    log 'Removing the Apache connector via wsconfig...'
+    "$CF_INSTALL_DIR/jre/bin/java" -jar "$CF_INSTALL_DIR/cfusion/runtime/lib/wsconfig.jar" -remove -ws Apache -dir "$APACHE_CONF_DIR" >/dev/null 2>&1 || true
+  fi
+  # Remove ColdFusion/lockdown artifacts from Apache's own config directly.
+  # A stale Include left behind by a prior attempt (after an install
+  # directory was removed without this step) breaks Apache's config parse
+  # entirely, which then makes lockdown's own Apache stop/restart fail and
+  # roll back with no indication the real cause was leftover state.
+  rm -f -- "$APACHE_CONF_DIR/cf_lockdown.conf" "$APACHE_CONF_DIR/workers.properties" \
+          "$APACHE_CONF_DIR/mod_jk.conf" "$APACHE_CONF_DIR/mod_jk.so" \
+          "$APACHE_CONF_DIR/mods-available/jk.load" "$APACHE_CONF_DIR/mods-available/jk.conf" \
+          "$APACHE_CONF_DIR/mods-enabled/jk.load" "$APACHE_CONF_DIR/mods-enabled/jk.conf"
+  find "$APACHE_CONF_DIR" -maxdepth 2 -name 'mod_jk*.so' -delete 2>/dev/null || true
+  if [[ -f "$APACHE_CONF_DIR/apache2.conf" ]]; then
+    sed -i -E '/^[[:space:]]*Include[[:space:]]+"?[^"]*(coldfusion2025|mod_jk|cf_lockdown)[^"]*"?[[:space:]]*$/Id' "$APACHE_CONF_DIR/apache2.conf"
+  fi
+  if command -v "${APACHE_CTL_PATH}" >/dev/null 2>&1; then
+    "${APACHE_CTL_PATH}" configtest || die "Apache config is still broken after removing ColdFusion connector artifacts; inspect ${APACHE_CONF_DIR} manually before retrying."
+    apache_ctl restart || log 'Apache restart failed during reset; the next install run will retry it.'
+  fi
+
+  rm -rf -- "$CF_INSTALL_DIR" "$WORK_DIR"
+  rm -f -- "/root/ColdFusion-Admin-Credentials.txt"
+  if [[ -n ${SUDO_USER:-} ]]; then
+    local home; home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+    [[ -z $home ]] || rm -f -- "$home/ColdFusion-Admin-Credentials.txt" "$home/Desktop/ColdFusion-Admin-Credentials.txt"
+  fi
+
+  if id "$RUNTIME_USER" >/dev/null 2>&1; then
+    userdel "$RUNTIME_USER" || die "Could not remove runtime user $RUNTIME_USER (a process may still own it). Investigate before retrying."
+    id "$RUNTIME_USER" >/dev/null 2>&1 && die "Runtime user $RUNTIME_USER still exists after userdel; reset incomplete."
+    getent group "$RUNTIME_USER" >/dev/null 2>&1 && groupdel "$RUNTIME_USER" 2>/dev/null
+  fi
+  log 'Reset complete. Re-run without --reset to install fresh.'
 }
 stop_cf() {
   local _
@@ -280,7 +356,7 @@ main() {
 set +x
 set -Eeuo pipefail
 umask 077
-LOCKDOWN=true UPDATE_ONLY=false PROMPT_PASSWORD=false
+LOCKDOWN=true UPDATE_ONLY=false PROMPT_PASSWORD=false ALLOW_UNSUPPORTED_OS=false RESET=false
 CF_INSTALL_DIR=/opt/coldfusion2025 WORK_DIR=/var/lib/cf2025-local
 RUNTIME_USER=cfuser CF_ADMIN_USERNAME=admin CF_ADMIN_PORT=8500
 CF_INSTALL_TYPE_CODE=3 CF_DEPLOYMENT_TYPE_CODE=1 CF_SECURE_PROFILE=true CF_DEV_PROFILE=false
@@ -288,12 +364,18 @@ CF_AUTO_ENABLE_UPDATES=true CF_UPDATE_TRUE=0 CF_AUTO_UPDATE_TRUE=0 CHANGE_SHUTDO
 CF_URL=https://trials.adobe.com/AdobeProducts/CSTD/16/linux64/ColdFusion_2025_GUI_WWEJ_linux64.bin
 AUTH_CONFIG='' PASSWORD_FILE='' CF_HASH='' LD_HASH=''
 LD_URL=https://cfdownload.adobe.com/pub/adobe/coldfusion/2025/lockdown/ColdFusion_2025_Lockdown_WWEJ_linux64.bin
+OS_FAMILY=debian APACHE_PACKAGE=apache2 APACHE_SERVICE=apache2 APACHE_CONF_DIR=/etc/apache2
+APACHE_BIN_PATH=/usr/sbin/apache2 APACHE_CTL_PATH=/usr/sbin/apachectl APACHE_USER=www-data APACHE_GROUP=www-data
+WEBROOT_PATH=/var/www/html
+PKG_INSTALL=(apt-get install -y) PKG_UPDATE=(apt-get update -y)
 while (($#)); do
   case "$1" in
     --help) usage; exit 0 ;;
     --no-lockdown) LOCKDOWN=false; shift ;;
     --update-only) UPDATE_ONLY=true; shift ;;
     --prompt-admin-password) PROMPT_PASSWORD=true; shift ;;
+    --allow-unsupported-os) ALLOW_UNSUPPORTED_OS=true; shift ;;
+    --reset) RESET=true; shift ;;
     --installer-url|--lockdown-url|--download-config|--admin-password-file|--runtime-user|--install-dir|--work-dir|--installer-sha256|--lockdown-sha256|--install-type)
       (($# >= 2)) || die "$1 needs a value"
       case "$1" in
@@ -309,11 +391,19 @@ while (($#)); do
 done
 [[ $EUID == 0 ]] || die 'Run as root.'
 source /etc/os-release
-[[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || die 'Requires Ubuntu 24.04 LTS.'
+[[ $ID == ubuntu ]] || die 'Requires Ubuntu.'
+if [[ ${VERSION_ID:-} != 24.04 ]]; then
+  [[ $ALLOW_UNSUPPORTED_OS == true ]] || die 'Requires Ubuntu 24.04 LTS. Pass --allow-unsupported-os to use another Ubuntu release as an explicit, untested fallback outside Adobe'"'"'s documented ColdFusion 2025 support.'
+  log "WARNING: Running on Ubuntu ${VERSION_ID:-unknown}, not Adobe's documented ColdFusion 2025 platform (24.04 LTS). Continuing only because --allow-unsupported-os was given; every update, lockdown and runtime check below still applies unchanged."
+fi
 [[ $(uname -m) == x86_64 ]] || die 'Requires x86_64.'
 validate_paths
 [[ $RUNTIME_USER =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || die 'Invalid runtime user.'
 [[ ! -L $WORK_DIR && ! -L $CF_INSTALL_DIR ]] || die 'Symlinked install/work paths are refused.'
+if [[ $RESET == true ]]; then
+  reset_lab
+  exit 0
+fi
 if [[ -e $WORK_DIR ]]; then
   [[ $(stat -c %u "$WORK_DIR") == 0 && $(stat -c %a "$WORK_DIR") == 700 ]] || die 'Existing work directory must be root-owned mode 700.'
 else
@@ -450,10 +540,6 @@ CREDS
   fetch "$CF_URL" "$WORK_DIR/coldfusion.bin"; check_binary "$WORK_DIR/coldfusion.bin" "$CF_HASH"
   if [[ $LOCKDOWN == true ]]; then fetch "$LD_URL" "$WORK_DIR/lockdown.bin"; check_binary "$WORK_DIR/lockdown.bin" "$LD_HASH"; fi
 fi
-OS_FAMILY=debian APACHE_PACKAGE=apache2 APACHE_SERVICE=apache2 APACHE_CONF_DIR=/etc/apache2
-APACHE_BIN_PATH=/usr/sbin/apache2 APACHE_CTL_PATH=/usr/sbin/apachectl APACHE_USER=www-data APACHE_GROUP=www-data
-WEBROOT_PATH=/var/www/html
-PKG_INSTALL=(apt-get install -y) PKG_UPDATE=(apt-get update -y)
 # Vendor output may contain sensitive values. Keep it inside the root-only work directory.
 exec 3>&1 4>&2
 exec >>"$WORK_DIR/provisioning.log" 2>&1
@@ -471,7 +557,7 @@ set -a
 source /etc/apache2/envvars
 set +a
 a2enmod headers rewrite >/dev/null
-systemctl enable --now "${APACHE_SERVICE}"
+apache_ctl enable
 log "Apache (${APACHE_SERVICE}) is running."
 fi
 
@@ -753,6 +839,15 @@ PROPS
   # fails silently ("Failed to change the permissions!").
   getent group localhost >/dev/null 2>&1 || groupadd localhost
 
+  # Belt-and-suspenders: re-provision the Apache lock directory immediately
+  # before the Lockdown Tool restarts Apache for the runtime-user change.
+  # On hosts where systemd is not PID 1, /run is rebuilt without this
+  # directory and apache2ctl's restart then fails silently, which the
+  # Lockdown Tool reports only as "Failed to change the permissions!"
+  # followed by a rollback -- nothing points at the real cause.
+  install -d -m 0755 -o root -g root /run/lock
+  install -d -m 0755 -o root -g root /run/lock/apache2
+
   # Root-cause fix for an Adobe Lockdown Tool bug: the tool restarts
   # ColdFusion (for the runtime-user change) by shelling out to this
   # "coldfusion" launcher script, which backgrounds the Java process via
@@ -831,7 +926,7 @@ PROPS
       -script "${APACHE_CTL_PATH}" \
       -v
   fi
-  systemctl restart "${APACHE_SERVICE}"
+  apache_ctl restart
 
   # The Lockdown Tool hang (above) also means the shutdown-port change never
   # ran. Apply it directly to server.xml if it's still on the default; the
@@ -851,7 +946,7 @@ else
     -bin "${APACHE_BIN_PATH}" \
     -script "${APACHE_CTL_PATH}" \
     -v
-  systemctl restart "${APACHE_SERVICE}"
+  apache_ctl restart
 fi
 
 # Workaround for a wsconfig.jar bug: the cf_scripts <PreResources> entry it
