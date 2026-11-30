@@ -8,7 +8,7 @@ log() { printf '[install-cf2025] %s\n' "$*"; }
 die() { printf '[install-cf2025] ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'USAGE'
-sudo bash test.sh [options]
+sudo bash setup-any-ubuntu-microvm-v2.sh [options]
 Experimental installer: detects systemd or uses Apache's native control script.
 Other Ubuntu releases/containers remain untested and outside the supported lab.
   --installer-url URL         Default: public Adobe Linux GUI installer URL
@@ -24,9 +24,120 @@ Other Ubuntu releases/containers remain untested and outside the supported lab.
   --install-type TYPE         developer (default) or trial
   --no-lockdown               Updates still mandatory
   --update-only               Explicit update of existing installation; no credentials changed
+  --verify-only              Recheck an existing lab; no install/update/restart/config repair
+  --expected-level NUMBER    Verify-only assertion; must also match the freshly fetched catalog
+  --status                   Read recorded run state; does not verify current server health
   --help
 USAGE
 }
+# All state values below are controlled labels/UUIDs/numbers, never passwords.
+write_run_state() {
+  local state=$1 code=$2 stat_line rest boot started
+  local -a state_fields
+  stat_line=$(cat "/proc/$$/stat")
+  rest=${stat_line##*) }
+  read -r -a state_fields <<<"$rest"
+  started=${state_fields[19]}
+  read -r boot < /proc/sys/kernel/random/boot_id
+  printf '{"status":"%s","run_id":"%s","mode":"%s","stage":"%s","pid":%s,"start_ticks":"%s","boot_id":"%s","exit_code":%s,"updated_utc":"%s"}\n' \
+    "$state" "$RUN_ID" "$RUN_MODE" "$CURRENT_STAGE" "$$" "$started" "$boot" "$code" "$(date -u +%FT%TZ)" >"$WORK_DIR/last-run.json.tmp.$$"
+  mv -f -- "$WORK_DIR/last-run.json.tmp.$$" "$WORK_DIR/last-run.json"
+}
+stage() {
+  [[ $1 =~ ^[a-z][a-z0-9-]*$ ]] || die 'Invalid stage label.'
+  CURRENT_STAGE=$1
+  printf '%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$RUN_ID" "$CURRENT_STAGE" >>"$WORK_DIR/stage.log"
+  printf '%s\n' "$CURRENT_STAGE" >"$WORK_DIR/stage.tmp.$$"
+  mv -f -- "$WORK_DIR/stage.tmp.$$" "$WORK_DIR/stage"
+  write_run_state running 0
+  log "Stage: $CURRENT_STAGE"
+}
+on_signal() {
+  RUN_INTERRUPTED=true
+  exit "$1"
+}
+read_status() {
+  # No lock, packages, downloads or mutations: safe to poll the current installer.
+  python3 - "$WORK_DIR" <<'PY'
+import json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+path = work / 'last-run.json'
+if not path.is_file():
+    print(json.dumps({'status': 'not-started-or-untracked', 'message': 'No v2 run record. A ready.json alone is not current run proof.'}))
+    raise SystemExit(4)
+try:
+    state = json.loads(path.read_text())
+    if state['status'] == 'running':
+        proc = pathlib.Path('/proc') / str(int(state['pid']))
+        alive = False
+        try:
+            fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+            alive = (fields[0] not in ('Z', 'X') and fields[19] == state['start_ticks']
+                     and pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip() == state['boot_id'])
+        except (OSError, IndexError):
+            pass
+        if not alive:
+            state['status'] = 'interrupted-or-killed'
+        print(json.dumps(state))
+        raise SystemExit(2 if alive else 3)
+    if state['status'] == 'ready':
+        ready = json.loads((work / 'ready.json').read_text())
+        if ready.get('status') != 'ready' or ready.get('run_id') != state['run_id']:
+            raise ValueError('Readiness record does not match the latest run.')
+        print(json.dumps(ready))
+        raise SystemExit(0)
+    print(json.dumps(state))
+    raise SystemExit(3)
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print(json.dumps({'status': 'invalid-record', 'error': str(exc)}))
+    raise SystemExit(3)
+PY
+}
+download_installer() {
+  local url=$1 destination=$2 hash=${3:-}
+  if [[ -n $hash ]]; then
+    [[ $hash =~ ^[a-fA-F0-9]{64}$ ]] || die 'Invalid trusted installer SHA-256.'
+    if [[ -f $destination && ! -L $destination ]] && [[ $(sha256sum "$destination" | cut -d' ' -f1) == "${hash,,}" ]]; then
+      check_binary "$destination" "$hash"
+      log 'Reusing a cached installer matching the caller-supplied SHA-256.'
+      return
+    fi
+  fi
+  fetch "$url" "$destination"
+  check_binary "$destination" "$hash"
+}
+check_lockdown_log() {
+  local directory="$CF_INSTALL_DIR/lockdown/cfusion/Logs"
+  [[ $LOCKDOWN == true ]] || return 0
+  [[ -d $directory ]] || die 'Lockdown log directory is missing.'
+  grep -rEq 'ColdFusion Server has been locked down successfully|Successfully locked down ColdFusion!' "$directory" || die 'Lockdown completion marker is missing.'
+  ! grep -riq 'rolling back' "$directory" || die 'Lockdown rolled back.'
+}
+apache_connector_probe() {
+  local name token response
+  name="cfconnector$(openssl rand -hex 16).cfm"
+  token=$(openssl rand -hex 16)
+  PROBE_PATH="$WEBROOT_PATH/$name"
+  printf '<cfif cgi.remote_addr NEQ "127.0.0.1"><cfheader statuscode="404"><cfabort></cfif><cfcontent type="text/plain" reset="true"><cfoutput>%s</cfoutput>' "$token" >"$PROBE_PATH"
+  chmod 644 "$PROBE_PATH"
+  response=$(curl -fsS --max-time 30 "http://127.0.0.1/$name") || die 'Apache connector probe request failed.'
+  rm -f -- "$PROBE_PATH"; PROBE_PATH=
+  [[ $response == "$token" ]] || die 'Apache did not execute the ColdFusion connector probe.'
+}
+run_readiness_checks() {
+  stage verify
+  wait_cf
+  assert_hotfix_log
+  verify_update
+  verify_runtime_identity
+  check_lockdown_log
+  "$APACHE_CTL_PATH" configtest >"$WORK_DIR/apache-configtest.log" 2>&1
+  apache_connector_probe
+  printf '\nVerified update: %s\nStatus: complete\n' "$LATEST_LEVEL" >>"$WORK_DIR/README-credentials.md"
+  log 'All required live readiness checks passed; committing receipts.'
+  write_lab_receipt
+}
+
 detect_service_backend() {
   SERVICE_BACKEND=apachectl
   # Do not trust command -v systemctl: a previous attempt may have installed a
@@ -36,7 +147,7 @@ detect_service_backend() {
     /usr/bin/systemctl show-environment >/dev/null 2>&1 || die 'systemd is PID 1 but its manager is inaccessible; refusing to guess a fallback.'
     SERVICE_BACKEND=systemd
   fi
-  log "Experimental test.sh: Ubuntu ${VERSION_ID:-unknown}; Apache backend: $SERVICE_BACKEND."
+  log "Experimental setup-any-ubuntu-microvm-v2.sh: Ubuntu ${VERSION_ID:-unknown}; Apache backend: $SERVICE_BACKEND."
 }
 prepare_apache_runtime() {
   local run_dir lock_dir
@@ -270,6 +381,7 @@ DOC_ROOT=$CF_INSTALL_DIR/cfusion/wwwroot/
 INSTANCE_LIST=ALL
 COMMAND_INSTALL=true
 PROPS
+  stage hotfix
   log 'Stopping ColdFusion fully before installing the core hotfix in a standalone JVM...'
   stop_cf
   started=$(date +%s)
@@ -319,9 +431,10 @@ print('Portal credentials saved to ' + str(destination))
 PY
 }
 write_lab_receipt() {
-  python3 - "$WORK_DIR" "$CF_INSTALL_DIR" "$LATEST_LEVEL" "$LOCKDOWN" "$CF_ADMIN_PORT" "$WEBROOT_PATH" "$RUNTIME_USER" <<'PY'
+  local ready_json
+  ready_json=$(python3 - "$WORK_DIR" "$CF_INSTALL_DIR" "$LATEST_LEVEL" "$LOCKDOWN" "$CF_ADMIN_PORT" "$WEBROOT_PATH" "$RUNTIME_USER" "$RUN_ID" "$RUN_MODE" <<'PY'
 import datetime, json, os, pathlib, re, sys, tempfile
-work, install, level, lockdown, port, webroot, runtime_user = sys.argv[1:]
+work, install, level, lockdown, port, webroot, runtime_user, run_id, mode = sys.argv[1:]
 work = pathlib.Path(work)
 level = int(level)
 if level < 1 or lockdown not in ('true', 'false'):
@@ -340,7 +453,7 @@ checked = datetime.datetime.now(datetime.timezone.utc).isoformat()
 credentials = {'administrator': {'url': admin_url, 'username': username, 'password': password}}
 receipt = {
     'product': 'Adobe ColdFusion', 'release': '2025',
-    'update_level': level, 'verified_utc': checked,
+    'update_level': level, 'verified_utc': checked, 'run_id': run_id, 'verification_mode': mode,
     'catalog_url': 'https://guides.adobe.com/coldfusion/en/docs/introduction-to-coldfusion/coldfusion-2025-updates.html',
     'lockdown': lockdown == 'true',
     'checks': {'core_hotfix_zero_errors': True, 'live_update_matches_catalog': True,
@@ -349,7 +462,7 @@ receipt = {
     'runtime_user': runtime_user,
 }
 ready = {
-    'status': 'ready', 'product': 'Adobe ColdFusion', 'release': '2025',
+    'status': 'ready', 'product': 'Adobe ColdFusion', 'release': '2025', 'run_id': run_id,
     'application_url': 'http://localhost/', 'administrator_url': admin_url,
     'install_directory': install, 'webroot': webroot, 'logs_directory': str(work),
     'credentials_file': str(work / 'credentials.json'),
@@ -371,12 +484,18 @@ save('security-receipt.json', receipt)
 save('ready.json', ready)
 print(json.dumps(ready))
 PY
+)
+  stage complete
+  write_run_state ready 0
+  RUN_FINISHED=true
+  # Receipts and run state are durable before best-effort console delivery.
+  { printf '%s\n' "$ready_json" >&3; } 2>/dev/null || :
 }
 main() {
 set +x
 set -Eeuo pipefail
 umask 077
-LOCKDOWN=true UPDATE_ONLY=false PROMPT_PASSWORD=false
+LOCKDOWN=true UPDATE_ONLY=false PROMPT_PASSWORD=false VERIFY_ONLY=false STATUS_ONLY=false EXPECTED_LEVEL=
 CF_INSTALL_DIR=/opt/coldfusion2025 WORK_DIR=/var/lib/cf2025-local
 RUNTIME_USER=cfuser CF_ADMIN_USERNAME=admin CF_ADMIN_PORT=8500
 CF_INSTALL_TYPE_CODE=3 CF_DEPLOYMENT_TYPE_CODE=1 CF_SECURE_PROFILE=true CF_DEV_PROFILE=false
@@ -389,6 +508,12 @@ while (($#)); do
     --help) usage; exit 0 ;;
     --no-lockdown) LOCKDOWN=false; shift ;;
     --update-only) UPDATE_ONLY=true; shift ;;
+    --verify-only) VERIFY_ONLY=true; shift ;;
+    --status) STATUS_ONLY=true; shift ;;
+    --expected-level)
+      (($# >= 2)) || die '--expected-level needs a value.'
+      EXPECTED_LEVEL=$2; shift 2 ;;
+
     --prompt-admin-password) PROMPT_PASSWORD=true; shift ;;
     --installer-url|--lockdown-url|--download-config|--admin-password-file|--runtime-user|--install-dir|--work-dir|--installer-sha256|--lockdown-sha256|--install-type)
       (($# >= 2)) || die "$1 needs a value"
@@ -404,6 +529,15 @@ while (($#)); do
   esac
 done
 [[ $EUID == 0 ]] || die 'Run as root.'
+validate_paths
+[[ $VERIFY_ONLY != true || $UPDATE_ONLY != true ]] || die '--verify-only and --update-only are mutually exclusive.'
+[[ -z $EXPECTED_LEVEL || ( $VERIFY_ONLY == true && $EXPECTED_LEVEL =~ ^[1-9][0-9]*$ ) ]] || die '--expected-level requires --verify-only and a positive integer.'
+if [[ $STATUS_ONLY == true ]]; then
+  [[ $VERIFY_ONLY == false && $UPDATE_ONLY == false && -z $EXPECTED_LEVEL ]] || die '--status cannot be combined with install/verification modes.'
+  read_status
+  return
+fi
+
 source /etc/os-release
 [[ $ID == ubuntu ]] || die 'Requires Ubuntu.'
 if [[ ${VERSION_ID:-} != 24.04 ]]; then
@@ -422,10 +556,13 @@ fi
 exec 9>"$WORK_DIR/install.lock"
 flock -n 9 || die 'Another local installer is running.'
 [[ $WORK_DIR != "$CF_INSTALL_DIR" && $WORK_DIR != "$CF_INSTALL_DIR/"* && $CF_INSTALL_DIR != "$WORK_DIR/"* ]] || die 'Install and work directories must be separate.'
-if [[ $UPDATE_ONLY == true ]]; then
+if [[ $UPDATE_ONLY == true || $VERIFY_ONLY == true ]]; then
   [[ -x $CF_INSTALL_DIR/cfusion/bin/coldfusion ]] || die 'No installation at --install-dir.'
+  if [[ $VERIFY_ONLY == true ]]; then
+    [[ -f $WORK_DIR/README-credentials.md && ! -L $WORK_DIR/README-credentials.md ]] || die 'Verify-only requires the original protected credential record; no credentials will be invented or reset.'
+  fi
 else
-  [[ ! -e $CF_INSTALL_DIR && ! -e $WORK_DIR/README-credentials.md ]] || die 'Existing/partial install or credentials detected. Use --update-only for a completed installation; otherwise review/restore the VM.'
+  [[ ! -e $CF_INSTALL_DIR && ! -e $WORK_DIR/README-credentials.md ]] || die 'Existing/partial install or credentials detected. Use --verify-only to recheck an existing lab without changing it, or review/restore the VM.'
   ! id "$RUNTIME_USER" >/dev/null 2>&1 || die 'Runtime account already exists; refusing to adopt or reset it.'
   ! pgrep -f '/[c]fusion/(runtime|bin)' >/dev/null || die 'Another ColdFusion installation appears to be running.'
   [[ -n $CF_URL ]] || die 'Supply an authorized Adobe installer URL (see --help).'
@@ -435,11 +572,44 @@ protected_file() {
 }
 cleanup() {
   local result=$?
+  trap - EXIT
+  set +e
   rm -f -- "$WORK_DIR/cf-silent.properties" "$WORK_DIR/lockdown-silent.properties" "$WORK_DIR/hotfix-silent.properties"
   [[ -z ${PROBE_PATH:-} ]] || rm -f -- "$PROBE_PATH"
-  if ((result)); then log "Failed. Inspect protected diagnostics in $WORK_DIR and Adobe logs; no automatic troubleshooting attempted."; fi
+  if ((result)); then
+    if [[ $RUN_INTERRUPTED == true ]]; then write_run_state interrupted "$result"; else write_run_state failed "$result"; fi
+    log "Failed/interrupted at $CURRENT_STAGE (exit $result). Inspect protected diagnostics in $WORK_DIR; no automatic recovery was attempted."
+  elif [[ $RUN_FINISHED != true ]]; then
+    write_run_state updated 0
+  fi
+  return "$result"
 }
+exec 3>&1 4>&2
+exec >>"$WORK_DIR/provisioning.log" 2>&1
+trap '' PIPE
+log() {
+  printf '[install-cf2025] %s\n' "$*" >>"$WORK_DIR/installer-progress.log"
+  { printf '[install-cf2025] %s\n' "$*" >&3; } 2>/dev/null || :
+}
+die() {
+  printf '[install-cf2025] ERROR: %s\n' "$*" >>"$WORK_DIR/installer-progress.log"
+  { printf '[install-cf2025] ERROR: %s\n' "$*" >&4; } 2>/dev/null || :
+  exit 1
+}
+read -r RUN_ID < /proc/sys/kernel/random/uuid
+RUN_MODE=install
+[[ $VERIFY_ONLY != true ]] || RUN_MODE=verify-only
+[[ $UPDATE_ONLY != true ]] || RUN_MODE=update-only
+RUN_INTERRUPTED=false RUN_FINISHED=false CURRENT_STAGE=initializing
 trap cleanup EXIT
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
+stage initializing
+OS_FAMILY=debian APACHE_PACKAGE=apache2 APACHE_SERVICE=apache2 APACHE_CONF_DIR=/etc/apache2
+APACHE_BIN_PATH=/usr/sbin/apache2 APACHE_CTL_PATH=/usr/sbin/apachectl APACHE_USER=www-data APACHE_GROUP=www-data
+WEBROOT_PATH=/var/www/html
+PKG_INSTALL=(apt-get install -y) PKG_UPDATE=(apt-get update -y)
 [[ -z $AUTH_CONFIG ]] || protected_file "$AUTH_CONFIG"
 [[ -z $PASSWORD_FILE ]] || protected_file "$PASSWORD_FILE"
 # Authentication config is trusted curl configuration. It must contain only auth/header/cookie options.
@@ -499,9 +669,14 @@ verify_update() {
   die 'Live ColdFusion update level did not match latest Adobe catalog.'
 }
 # Install native prerequisites before HTTPS metadata retrieval.
+if [[ $VERIFY_ONLY != true ]]; then
+stage prerequisites
 export DEBIAN_FRONTEND=noninteractive
 apt-get update >"$WORK_DIR/prerequisites.log" 2>&1
 apt-get install -y curl ca-certificates openssl python3 >>"$WORK_DIR/prerequisites.log" 2>&1
+else
+  for command in python3 curl openssl; do command -v "$command" >/dev/null || die "Verify-only prerequisite is missing: $command"; done
+fi
 if [[ -n $AUTH_CONFIG ]]; then
   python3 - "$AUTH_CONFIG" <<'PY' || die 'Curl auth config permits only quoted header/user/cookie/oauth2-bearer assignments.'
 import re, sys
@@ -512,12 +687,24 @@ for line in open(sys.argv[1]):
             raise SystemExit('Unsupported curl authentication configuration option')
 PY
 fi
+if [[ $VERIFY_ONLY != true ]]; then
 install -d -m 700 "$WORK_DIR/temp"
 export IATEMPDIR="$WORK_DIR/temp"
 [[ ,$(findmnt -n -o OPTIONS -T "$WORK_DIR/temp"), != *,noexec,* ]] || die 'Work directory is on a noexec filesystem; choose an executable --work-dir.'
+fi
+stage catalog
 fetch https://guides.adobe.com/coldfusion/en/docs/introduction-to-coldfusion/coldfusion-2025-updates.html "$WORK_DIR/adobe-updates.html" false
 LATEST_LEVEL=$(python3 -c 'import re,sys; s=open(sys.argv[1]).read(); n=re.findall(r"ColdFusion\s*(?:\(2025 release\)|2025)\s*Update\s+(\d+)",s,re.I); assert n,"Adobe update catalog format not recognized"; print(max(map(int,n)))' "$WORK_DIR/adobe-updates.html")
 [[ $LATEST_LEVEL =~ ^[1-9][0-9]*$ ]] || die 'Could not establish latest update from Adobe.'
+if [[ -n $EXPECTED_LEVEL && $EXPECTED_LEVEL != "$LATEST_LEVEL" ]]; then
+  die 'Expected level differs from the current Adobe catalog; verify-only will not install updates or relabel an older lab as current.'
+fi
+if [[ $VERIFY_ONLY == true ]]; then
+  run_readiness_checks
+  return
+fi
+stage downloads
+
 if [[ $UPDATE_ONLY == false ]]; then
   CF_ADMIN_PASSWORD=
   if [[ -n $PASSWORD_FILE ]]; then CF_ADMIN_PASSWORD=$(cat -- "$PASSWORD_FILE"); fi
@@ -547,23 +734,15 @@ Tomcat shutdown port requested: $SHUTDOWN_PORT_NEW
 Latest Adobe update required at start: $LATEST_LEVEL
 CREDS
   export_admin_credentials
-  fetch "$CF_URL" "$WORK_DIR/coldfusion.bin"; check_binary "$WORK_DIR/coldfusion.bin" "$CF_HASH"
-  if [[ $LOCKDOWN == true ]]; then fetch "$LD_URL" "$WORK_DIR/lockdown.bin"; check_binary "$WORK_DIR/lockdown.bin" "$LD_HASH"; fi
+  download_installer "$CF_URL" "$WORK_DIR/coldfusion.bin" "$CF_HASH"
+  if [[ $LOCKDOWN == true ]]; then download_installer "$LD_URL" "$WORK_DIR/lockdown.bin" "$LD_HASH"; fi
 fi
-OS_FAMILY=debian APACHE_PACKAGE=apache2 APACHE_SERVICE=apache2 APACHE_CONF_DIR=/etc/apache2
-APACHE_BIN_PATH=/usr/sbin/apache2 APACHE_CTL_PATH=/usr/sbin/apachectl APACHE_USER=www-data APACHE_GROUP=www-data
-WEBROOT_PATH=/var/www/html
-PKG_INSTALL=(apt-get install -y) PKG_UPDATE=(apt-get update -y)
-# Vendor output may contain sensitive values. Keep it inside the root-only work directory.
-exec 3>&1 4>&2
-exec >>"$WORK_DIR/provisioning.log" 2>&1
-log() { printf '[install-cf2025] %s\n' "$*" >&3; }
-die() { printf '[install-cf2025] ERROR: %s\n' "$*" >&4; exit 1; }
-printf 'Script: test.sh\nUbuntu: %s\nPID 1 executable: %s\nApache service backend: %s\nExperimental platform; not vendor certification.\n' \
+printf 'Script: setup-any-ubuntu-microvm-v2.sh\nUbuntu: %s\nPID 1 executable: %s\nApache service backend: %s\nExperimental platform; not vendor certification.\n' \
   "${VERSION_ID:-unknown}" "$(readlink -f /proc/1/exe)" "$SERVICE_BACKEND" >"$WORK_DIR/test-environment.txt"
 
 # --- Install and start Apache ------------------------------------------------
 if [[ $UPDATE_ONLY == false ]]; then
+stage apache-prerequisites
 log "Installing ${APACHE_PACKAGE}..."
 "${PKG_UPDATE[@]}" >/dev/null
 "${PKG_INSTALL[@]}" "${APACHE_PACKAGE}" curl ca-certificates openssl python3 fontconfig libxext6 libxi6 libxtst6 libxrender1 libnss3 >/dev/null
@@ -639,6 +818,7 @@ chmod 600 "${CF_PROPS_PATH}"
 if [[ -x "${CF_INSTALL_DIR}/cfusion/bin/coldfusion" ]]; then
   log "ColdFusion already appears installed at ${CF_INSTALL_DIR}, skipping installer."
 else
+  stage install
   log "Running ColdFusion 2025 silent installer (this takes a few minutes)..."
   (umask 022; timeout -k 10 1800 "${CF_INSTALLER_PATH}" -f "${CF_PROPS_PATH}" 9>&- 3>&- 4>&-) >"${WORK_DIR}/installer.log" 2>&1
 fi
@@ -668,6 +848,7 @@ install_core_update
 CFPM="${CF_INSTALL_DIR}/cfusion/bin/cfpm.sh"
 if [[ -f "${CFPM}" ]]; then
   chmod +x "${CFPM}"
+  stage package-update
   log "Updating ColdFusion to the latest version via cfpm..."
 
   # cfpm.sh update all prompts "Press Y to proceed:" even in non-interactive
@@ -874,6 +1055,7 @@ PROPS
     sed -i 's/Bootstrap -start &"/Bootstrap -start <\/dev\/null >\/dev\/null 2>\&1 \&"/' "${CF_LAUNCHER}"
   fi
 
+  stage lockdown
   log "Running the ColdFusion 2025 Server Auto-Lockdown Tool (Linux/Apache)..."
   # Bound with a generous timeout as a last-resort safety net in case some
   # other, still-unknown step hangs; the explicit "coldfusion restart" later
@@ -921,6 +1103,7 @@ PROPS
   # it reliably hangs (see timeout above) right after the runtime-user
   # restart and before it ever reaches that step, so the connector never
   # gets configured. Do it explicitly here; wsconfig is safe to (re)run.
+  stage connector
   log "Ensuring ColdFusion is connected to Apache (wsconfig)..."
   if "${CF_INSTALL_DIR}/jre/bin/java" -jar "${CF_INSTALL_DIR}/cfusion/runtime/lib/wsconfig.jar" -list -ws Apache 2>/dev/null \
       | grep -qF "${APACHE_CONF_DIR}"; then
@@ -946,6 +1129,7 @@ PROPS
     fi
   fi
 else
+  stage connector
   log "Skipping lockdown; connecting ColdFusion to Apache with wsconfig instead..."
   "${CF_INSTALL_DIR}/jre/bin/java" -jar "${CF_INSTALL_DIR}/cfusion/runtime/lib/wsconfig.jar" \
     -ws Apache \
@@ -965,6 +1149,7 @@ fi
 # moments later. Patch it in place; safe to run even if already fixed. The
 # alias here is "cf_scripts" when lockdown is skipped (wsconfig's default)
 # or the random CF_SCRIPTS_ALIAS generated above when lockdown ran.
+stage post-lockdown-config
 CF_SERVER_XML="${CF_INSTALL_DIR}/cfusion/runtime/conf/server.xml"
 SCRIPTS_ALIAS_FOR_FIX="${CF_SCRIPTS_ALIAS:-cf_scripts}"
 if [[ -f "${CF_SERVER_XML}" ]] && grep -q "webAppMount=\"${SCRIPTS_ALIAS_FOR_FIX}\"" "${CF_SERVER_XML}"; then
@@ -972,6 +1157,7 @@ if [[ -f "${CF_SERVER_XML}" ]] && grep -q "webAppMount=\"${SCRIPTS_ALIAS_FOR_FIX
   sed -i "s|webAppMount=\"${SCRIPTS_ALIAS_FOR_FIX}\"|webAppMount=\"/${SCRIPTS_ALIAS_FOR_FIX}\"|" "${CF_SERVER_XML}"
 fi
 
+stage final-restart
 stop_cf
 start_cf
 
@@ -980,27 +1166,14 @@ if [[ "$LOCKDOWN" == true ]]; then
   # with the corrected server.xml before the final Apache restart.
   wait_cf
 fi
+stage apache-restart
 apache_restart
 
 shred -u "${CF_PROPS_PATH}" 2>/dev/null || rm -f "${CF_PROPS_PATH}"
 
 
 
-wait_cf
-verify_update
-verify_runtime_identity
-"${APACHE_CTL_PATH}" configtest >"${WORK_DIR}/apache-configtest.log" 2>&1
-connector_name="cfconnector$(openssl rand -hex 16).cfm"
-connector_token=$(openssl rand -hex 16)
-PROBE_PATH="${WEBROOT_PATH}/$connector_name"
-printf '<cfif cgi.remote_addr NEQ "127.0.0.1"><cfheader statuscode="404"><cfabort></cfif><cfcontent type="text/plain" reset="true"><cfoutput>%s</cfoutput>' "$connector_token" >"$PROBE_PATH"
-chmod 644 "$PROBE_PATH"
-connector_response=$(curl -fsS --max-time 30 "http://127.0.0.1/$connector_name")
-[[ $connector_response == "$connector_token" ]] || die 'Apache did not execute the ColdFusion connector probe.'
-rm -f -- "$PROBE_PATH"; PROBE_PATH=
-printf "\nVerified update: %s\nScripts alias: /%s/\nStatus: complete\n" "$LATEST_LEVEL" "${CF_SCRIPTS_ALIAS:-cf_scripts}" >>"${WORK_DIR}/README-credentials.md"
-log "Done. ColdFusion is installed at ${CF_INSTALL_DIR}, Apache (${APACHE_SERVICE}) is fronting it."
-write_lab_receipt >&3
+run_readiness_checks
+
 }
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
-
